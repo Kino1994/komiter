@@ -1,0 +1,138 @@
+# Tooling
+
+Komiter is published once per Apache Spark release, with the artifact version equal to the
+Spark version it targets. `komiter_2.13:4.2.0` is the build for Spark 4.2.0; there is no
+separate connector version to map. This directory holds what produces that.
+
+## The shape of the problem
+
+The connector reaches into Spark internals — it walks an executed plan and reads private
+fields off the Kafka source — so it is bound to the Spark release it was compiled against.
+Two things therefore vary across the supported range:
+
+**Dependency versions.** Scala, the Kafka client and the Java target are not chosen here.
+They are copied from Apache Spark's own pom for each release, so the connector can never
+drag in a Kafka client or a Scala runtime that differs from the one the Spark it plugs into
+was built against. That is the whole reason `versions.json` exists rather than a hand-kept
+list.
+
+**The source itself.** Spark's internals moved three times across the supported range, which gives four
+source variants across twenty-four releases:
+
+| Variant | Spark | What is different |
+|---|---|---|
+| `a` | 3.5.0 – 3.5.9 | `scala.collection.JavaConverters`; the `SparkDataStream` is recovered by a typed match on `MicroBatchScanExec`; `DataSourceRDDPartition` holds a `Seq` |
+| `b` | 4.0.0 – 4.0.5 | `scala.jdk.CollectionConverters`; `StreamSourceAwareSparkPlan` arrives and replaces the typed match |
+| `c` | 4.1.0 – 4.1.4 | `StreamExecution` and `StreamingQueryWrapper` move to `…execution.streaming.runtime` |
+| `d` | 4.2.0 – 4.3.0 | `DataSourceRDDPartition` holds a single `Option[InputPartition]` instead of a `Seq` |
+
+Variant `a` has to compile under both Scala 2.12 and 2.13, which is why it uses the older
+`JavaConverters` spelling — `scala.jdk` only exists from 2.13.
+
+## `versions.json`
+
+The matrix. One entry per Spark release: the Scala versions Spark publishes for it, the
+Kafka client version, the Java target, which source variant it needs, and which Scala binary
+is the default. Regenerate it from Spark's poms rather than editing by hand.
+
+Two traps if you do regenerate it. In the `_2.13` poms of Spark 3.x the real `scala.version`
+lives inside the `scala-2.13` **profile**, while the top-level property still holds the 2.12
+value. And from Spark 3.4 onwards the `<properties>` block sits *after* `<profiles>` in the
+file. A regex over the raw XML gets both of these wrong; parse it as XML.
+
+## `retarget.py`
+
+```bash
+python3 tools/retarget.py 3.5.6
+```
+
+Rewrites `pom.xml`, the three Scala sources, the README and the demo so the tree targets that
+release. Idempotent, and independent of which version the tree was on before.
+
+The four source differences are stored as **pairs of alternative texts**, not as patches, so
+retargeting is a matter of swapping whichever alternative is present for the one the target
+needs. If none of the known alternatives is found the tool stops with an error rather than
+carrying on: a tree that has drifted would otherwise produce a build that looks retargeted
+and is not.
+
+## `verify-all.sh`
+
+```bash
+tools/verify-all.sh              # all 24 releases, 34 artifacts
+tools/verify-all.sh 3.5.0 3.5.1  # just these
+```
+
+Compiles every release, and both Scala binaries wherever Spark ships both, each with the JDK
+matching its Java target — 11 for the Spark 3.x line, which targets Java 8, and 17 for 4.x.
+
+This is not ceremony. The variant boundaries are drawn at minor versions, and a boundary that
+is right for the two releases it was derived from is not automatically right for the ones
+in between that were never built. Compiling all of them is what turns that from an assumption
+into a fact.
+
+## `verify-tests.sh`
+
+```bash
+tools/verify-tests.sh 3.5.0 4.0.0 4.1.0 4.2.0
+```
+
+Runs the suite — which starts a real embedded Kafka — against one release per variant.
+Compiling every version proves the APIs line up; this proves the behaviour does. Running it
+for all twenty-four would spend a lot of wall clock re-proving the same thing, since within
+a variant the source is identical and Spark's patch releases are API-compatible.
+
+## Coverage
+
+```bash
+mvn scoverage:report    # target/site/scoverage/index.html
+mvn scoverage:check     # fails below 95% of statements or 90% of branches
+```
+
+The scoverage plugin is declared in the pom that `retarget.py` writes, but not bound to the
+lifecycle: it recompiles everything instrumented, so an ordinary build does not pay for it.
+It needs Maven to run on JDK 17, whatever Java the release targets. The test JVM gets the
+module opens Spark's own launcher passes on 17, without which Spark 3.5 will not start there.
+
+The minimums sit a little under what the suite reaches (97.0% of statements and 94.4% of
+branches on Spark 4.3.0), so a change that drops coverage fails the check without the small
+differences between Spark lines tripping it. What is left uncovered on 4.x are the three
+lines for a leaf without a stream handle, which only Spark 3.5 produces: from 4.0 every
+streaming scan carries its stream and always finds its source.
+
+## `check-deps.py` and `audit.sh`
+
+```bash
+python3 tools/check-deps.py 3.5.6   # one release
+tools/audit.sh                      # all of them
+```
+
+`check-deps.py` fetches Spark's own published pom and asserts that the generated `pom.xml`
+declares exactly the same Scala, Kafka and Java target. It deliberately does **not** compare
+against `versions.json`: that file is the input to generation, so checking against it would
+only prove the generator ran, not that the numbers in it are right. Comparing against Spark
+closes that loop.
+
+`audit.sh` runs the whole thing per release — the dependency check, a compile of every Scala
+binary, an install, a read of the class-file major version out of the resulting jar, and a
+compile of the demo against the artifact that was just installed.
+
+The bytecode check earns its place: `maven.compiler.target` only matters if it reaches the
+Scala compiler, and a Spark 3.5 artifact emitted as Java 11 bytecode would fail on the Java 8
+clusters that line targets while every other step still reported success.
+
+Building the demo against the installed artifact is the only step that exercises the demo's
+own dependencies and the Scala suffix on the artifact name. It is how the missing `_2.12` /
+`_2.13` suffix in `demo/pom.xml` was caught.
+
+One caution: do not edit these scripts while they are running. Bash reads a script by byte
+offset as it executes, so an edit mid-run shifts the ground under it and produces syntax
+errors that look like bugs in the script rather than what they are.
+
+## Adding a Spark release
+
+1. Add it to `versions.json`, copying Scala, Kafka and the Java target from Spark's pom for
+   that release. Pick the variant by minor version, or add a fifth if Spark moved something
+   again.
+2. `tools/verify-all.sh <version>` — if the internals moved, this is where it shows up.
+   `tools/verify-tests.sh <version>` if it needed a new variant.
+3. `python3 tools/retarget.py <version>`, commit, tag `v<version>`.
